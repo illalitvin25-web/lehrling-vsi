@@ -48,6 +48,15 @@ class GrokVoice(VoiceProvider):
         self._reader: asyncio.Task | None = None
         self._closed = False
         self._pending_fn_args: dict[str, str] = {}
+        self._pending_fn_names: dict[str, str] = {}
+        self._turn_fn_calls = 0
+        self._turn_fn_done = 0
+        self._turn_response_done = False
+        self._turn_needs_create = False
+        self._on_turn_complete: Callable[[], Any] | None = None
+
+    def set_turn_complete_hook(self, hook: Callable[[], Any] | None) -> None:
+        self._on_turn_complete = hook
 
     async def start(self, instructions: str, tools: list[dict]) -> None:
         import websockets
@@ -102,6 +111,27 @@ class GrokVoice(VoiceProvider):
                 log.error("voice", "voice.error", str(exc), exc=exc)
                 await self.on_message("error", {"text": str(exc)})
 
+    def _reset_turn(self) -> None:
+        self._turn_fn_calls = 0
+        self._turn_fn_done = 0
+        self._turn_response_done = False
+        self._turn_needs_create = False
+
+    async def _maybe_finish_tool_turn(self) -> None:
+        # TZ M9: after several function calls, send all outputs then ONE response.create
+        if (
+            self._turn_needs_create
+            and self._turn_response_done
+            and self._turn_fn_done >= self._turn_fn_calls
+            and self._turn_fn_calls > 0
+        ):
+            await self.response_create()
+            self._reset_turn()
+            if self._on_turn_complete:
+                result = self._on_turn_complete()
+                if asyncio.iscoroutine(result) or asyncio.isfuture(result):
+                    await result
+
     async def _handle_server_event(self, msg: dict) -> None:
         typ = msg.get("type") or ""
         if typ in ("response.output_audio.delta", "response.audio.delta"):
@@ -120,28 +150,57 @@ class GrokVoice(VoiceProvider):
             if text:
                 await self.on_message("transcript", {"text": text})
             return
+        if typ in ("response.output_item.added", "response.output_item.done"):
+            item = msg.get("item") or {}
+            if item.get("type") == "function_call":
+                call_id = item.get("call_id") or item.get("id") or ""
+                name = item.get("name") or ""
+                if call_id and name:
+                    self._pending_fn_names[call_id] = name
+            return
         if typ == "response.function_call_arguments.delta":
             call_id = msg.get("call_id") or msg.get("id") or ""
             self._pending_fn_args[call_id] = self._pending_fn_args.get(call_id, "") + (msg.get("delta") or "")
             return
         if typ == "response.function_call_arguments.done":
             call_id = msg.get("call_id") or ""
-            name = msg.get("name") or ""
+            name = msg.get("name") or self._pending_fn_names.get(call_id) or ""
             args_raw = msg.get("arguments") or self._pending_fn_args.pop(call_id, "{}")
             try:
                 arguments = json.loads(args_raw) if isinstance(args_raw, str) else (args_raw or {})
             except json.JSONDecodeError:
                 arguments = {}
+            self._turn_fn_calls += 1
             await self.on_message(
                 "function_call",
                 {"call_id": call_id, "name": name, "arguments": arguments},
             )
+            return
+        if typ == "response.done":
+            self._turn_response_done = True
+            await self.on_message("response_done", {})
+            await self._maybe_finish_tool_turn()
             return
         if typ == "error" or typ == "response.error":
             err = msg.get("error") or msg
             text = err.get("message") if isinstance(err, dict) else str(err)
             await self.on_message("error", {"text": text})
             return
+
+    async def mark_function_output_sent(self) -> None:
+        self._turn_fn_done += 1
+        self._turn_needs_create = True
+        await self._maybe_finish_tool_turn()
+        # Fallback if response.done is delayed/missing
+        if self._turn_needs_create and self._turn_fn_done >= self._turn_fn_calls:
+
+            async def _deferred() -> None:
+                await asyncio.sleep(0.2)
+                if self._turn_needs_create and self._turn_fn_done >= self._turn_fn_calls:
+                    self._turn_response_done = True
+                    await self._maybe_finish_tool_turn()
+
+            asyncio.create_task(_deferred())
 
     async def append_audio(self, b64: str) -> None:
         if not self._ws:
@@ -151,6 +210,7 @@ class GrokVoice(VoiceProvider):
     async def commit(self) -> None:
         if not self._ws:
             return
+        self._reset_turn()
         await self._ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
         await self._ws.send(json.dumps({"type": "response.create"}))
 
@@ -330,8 +390,24 @@ def _pcm16_to_wav(pcm: bytes, rate: int = 24000) -> bytes:
     return buf.getvalue()
 
 
+def voice_provider_name() -> str:
+    return (os.getenv("VOICE_PROVIDER") or "grok").strip().lower() or "grok"
+
+
+async def health_voice() -> str:
+    """For Dev A GET /api/health — probes provider config (not a live WS hello)."""
+    provider = voice_provider_name()
+    if provider == "mazed":
+        if not (os.getenv("MAZED_API_KEY") or "").strip():
+            return "error: MAZED_API_KEY missing"
+        return "ok"
+    if not (os.getenv("XAI_API_KEY") or "").strip():
+        return "error: XAI_API_KEY missing"
+    return "ok" if provider == "grok" else f"error: unknown VOICE_PROVIDER={provider}"
+
+
 def make_voice(on_message: OnMessage) -> VoiceProvider:
-    provider = (os.getenv("VOICE_PROVIDER") or "grok").strip().lower()
+    provider = voice_provider_name()
     if provider == "mazed":
         return MazedVoice(on_message)
     return GrokVoice(on_message)
@@ -367,6 +443,17 @@ class VoiceSession:
         if typ == "function_call":
             await self._handle_function_call(payload)
             return
+        if typ == "response_done":
+            self.speaking = False
+            await self.send_browser(
+                {
+                    "type": "status",
+                    "session": "connected",
+                    "speaking": False,
+                    "audio_chunks": self._audio_chunks_out,
+                }
+            )
+            return
         if typ == "error":
             log.error("voice", "voice.provider.error", payload.get("text") or "")
             await self.send_browser({"type": "error", "text": payload.get("text") or "voice error"})
@@ -393,7 +480,8 @@ class VoiceSession:
         await self.send_browser({"type": "tool", "name": name, "say": say})
         if isinstance(self.provider, GrokVoice):
             await self.provider.send_function_output(call_id, result)
-            await self.provider.response_create()
+            # ONE response.create after all tool outputs in the turn (TZ M9)
+            await self.provider.mark_function_output_sent()
         elif isinstance(self.provider, MazedVoice):
             await self.provider.send_function_output(call_id, result)
 
@@ -405,7 +493,14 @@ class VoiceSession:
         await self.provider.start(VOICE_INSTRUCTIONS, TOOL_SCHEMAS)
         self._event_task = asyncio.create_task(self._event_speaker())
         await self._subscribe_events()
-        await self.send_browser({"type": "status", "session": "connected", "speaking": False})
+        await self.send_browser(
+            {
+                "type": "status",
+                "session": "connected",
+                "speaking": False,
+                "voice_provider": voice_provider_name(),
+            }
+        )
 
     async def _subscribe_events(self) -> None:
         try:

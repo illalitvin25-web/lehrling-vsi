@@ -57,10 +57,23 @@ Coach voice panel:
 | `/orderdesk` markup + `__lehrlingSnapshot` + recorder | Frontend |
 | `/coach` shell that hosts voice panel | Frontend |
 
+## M9a Mazed scout
+
+- Status: **blocked on stand** — no Mazed key/docs in repo environment.
+- Default: `VOICE_PROVIDER=grok`. Adapter classes `GrokVoice` / `MazedVoice` share the M9a interface; Mazed path uses REST-style STT→tools→TTS fallback until variant 1/2/3 is confirmed at the stand.
+- Hello: deferred; record result here after stand probe.
+
+## Gap fill (same PR, continue)
+
+- M9: batch all `function_call_output` then **one** `response.create`; track names via `response.output_item.*`; `response.done` clears speaking.
+- M10/M9a: export `voice_provider_name` + `health_voice` for Dev A `/api/health`.
+- M11: e2e adds teach after 10601 + re-run ticket; runs **twice** by default (`--once` to disable).
+- Phase 0: `--smoke-grok` lists models + health_text/stt/tts + ping/tts.
+
 ## Phase log
 
 ## — Фаза 0–1, M2 grok.py
-- Сделано: `chat_json`, `transcribe`, `tts`, `health_*`, disk cache, GrokUnavailable
+- Сделано: `chat_json`, `transcribe`, `tts`, `health_*`, `list_models`, disk cache, GrokUnavailable
 - Проверка: `python scripts/e2e.py --smoke-grok` (requires key); without key exits 0 skip
 - Проблемы: Dev A logs/events optional via `_compat`
 - Ключевые запросы: implement M2 against TZ without mocks
