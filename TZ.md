@@ -60,7 +60,7 @@
 |---|---|
 | Бэкенд | Python 3.11+, FastAPI, uvicorn (без `--reload` на демо), SQLite (`sqlite3`) |
 | LLM (текст) | Grok через `openai.AsyncOpenAI(base_url="https://api.x.ai/v1")`. **Только async**, иначе вызов Grok блокирует SSE и Playwright |
-| Голос (диалог) | Grok Voice Agent API `wss://api.x.ai/v1/realtime?model=grok-voice-latest`, **через наш бэкенд-ретранслятор** (ключ остаётся на сервере, функции выполняет сервер) |
+| Голос (диалог) | **API Mazed** (даст на хакатоне, `VOICE_PROVIDER=mazed`) или Grok Voice Agent API `wss://api.x.ai/v1/realtime?model=grok-voice-latest` (`VOICE_PROVIDER=grok`, запасной). Всегда **через наш бэкенд-ретранслятор** (ключи остаются на сервере, функции выполняет сервер). См. M9a |
 | Распознавание речи урока | `POST https://api.x.ai/v1/stt` (multipart, `model=grok-voice-transcribe-2.0`, файл WAV) |
 | Озвучка без голосовой сессии | `POST https://api.x.ai/v1/tts` (`text`, `voice_id`, `language`) → mp3 |
 | Запасной голос | Web Speech API (распознавание) + `speechSynthesis` в Chrome |
@@ -87,6 +87,9 @@ GROK_MODEL=...           # модель для обучения (с console.x.ai
 GROK_MODEL_FAST=...      # быстрая модель для ответа на вопрос, нового правила, объяснений
 VOICE_MODEL=grok-voice-latest
 VOICE_ID=eve
+VOICE_PROVIDER=grok     # mazed | grok — переключить на mazed, когда заработает (M9a)
+MAZED_API_KEY=           # выдадут на хакатоне
+MAZED_BASE_URL=          # из документации Mazed
 DOMAIN=support           # support | erp (план Б)
 AGENT_WINDOW=960,0,960,1040
 LIVE_STEP_MS=600
@@ -498,6 +501,18 @@ Grok, STT и TTS проверяются коротким настоящим за
 - Инструкции голосовой сессии: «You are Lehrling, an AI apprentice in a customer support team. You never invent facts about rules, exams, tickets or decisions: you call a tool and say its `say` field, shortened if needed. Keep every answer under two sentences. Messages starting with EVENT: are notifications — say them in one short sentence. Before calling stop_and_learn, teach or add_rule, say "Give me a moment." When the human answers your question, call answer_question. When they explain a mistake or answer your "I don't know" question, call teach. When they propose a new company rule, call add_rule; when they confirm or reject it, call confirm_rule. When they say approve or reject, call decide.»
 - Параметр `reasoning.effort`: начать с `"none"` (быстрее); если агент путает инструменты — `"high"`. Проверить в 12:00.
 - **Готово:** зажать пробел, сказать «What did you learn?» → агент вызывает `get_state` и отвечает голосом; «approve» в режиме `deciding` нажимает кнопку в правом окне.
+
+### M9a. Голос через API Mazed (Dev B, решение к 13:00; приз Mazed — наша цель)
+Организаторы подтвердили: **Mazed даст API на хакатоне**. Документации заранее нет, поэтому голос строим так, чтобы провайдер менялся одной переменной, без переделки фронта и инструментов.
+- `.env`: `VOICE_PROVIDER=mazed|grok` (по умолчанию `grok`), `MAZED_API_KEY=`, `MAZED_BASE_URL=`. Ключ Mazed, как и xAI, — только в `.env` и только на сервере.
+- Браузер всегда говорит с нашим `WS /ws/voice` по протоколу 6.8 — **он не меняется**. Внутри `voice_relay.py` — класс-адаптер: `GrokVoice` и `MazedVoice` с одинаковыми методами `start(instructions, tools)`, `append_audio(b64)`, `commit()`, `send_event_text(text)`, `close()` и одним колбэком `on_message(type, payload)` (`audio`, `transcript`, `function_call`, `error`). `tools.py`, `voice.js` и коуч о провайдере не знают.
+- **12:00–12:45 — разведка Mazed (Dev B, жёстко 45 мин):** получить ключ и доки у стенда Mazed, сделать один «hello» и записать в `docs/buildlog/dev-b.md`, какой у них вариант:
+  1. **Realtime WebSocket с вызовом функций** → `MazedVoice` по образцу `GrokVoice`, всё остальное как в M9.
+  2. **Только STT/TTS (REST)** → голосовой цикл свой: PTT → Mazed STT → текст в Grok (текстовый API с теми же tools из 6.7) → `say` → Mazed TTS → браузеру `audio`. Задержка выше, но всё честно и работает.
+  3. **Хостинговый агент, который сам дергает наши вебхуки** → добавить `POST /api/tools/{name}` (тело — аргументы функции, ответ — JSON с `say`), зарегистрировать 14 функций в их агенте, промпт — инструкции из M9. Для этого вебхуки должны быть доступны снаружи: `cloudflared tunnel --url http://localhost:8000` (поставить заранее).
+- **Правило 20 минут:** если к 13:00 «hello» через Mazed не работает — `VOICE_PROVIDER=grok`, Mazed пробуем снова после КТ 14:45 только при зелёном e2e. Демо не зависит от Mazed.
+- В коуче, в голосовой панели — метка провайдера («voice · Mazed» / «voice · Grok»), в `/api/health` — `voice_provider` и статус.
+- **Готово:** то же, что в M9, при `VOICE_PROVIDER=mazed`; переключение провайдера — перезапуск сервера, больше ничего.
 
 ### M10. Действия и запасной голос (Dev B, 13:30–15:00)
 - `tools.py`: 14 функций из 6.7 поверх модулей Dev A; у каждого ответа `say`.
