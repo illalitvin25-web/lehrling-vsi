@@ -156,7 +156,7 @@ lehrling/
 Кнопки (дословно): **Check tracking** (промежуточная: статус `Tracking: delivered` или `Tracking: lost in transit` по полю Delivery status, пишет лог), **Send replacement**, **Refund**, **Store credit**, **Escalate to supervisor**, **Reject** (финальные).
 
 Поведение:
-- При вводе `Order no` (событие `change`) программа делает `GET /api/orderdesk/orders/{no}` и заполняет поля только для чтения. Пока идёт запрос — `document.body.dataset.busy = "1"`, после — `"0"`. Статус `role="status"`: `Order 10452 loaded` или `Order not found`.
+- При вводе `Order no` (событие `change`) программа делает `GET /api/orderdesk/orders/{no}` и заполняет поля только для чтения. **Контракт busy:** в разметке `<body data-busy="0">`; в обработчике `change` **первой синхронной строкой**, до любого `await fetch`, — `document.body.dataset.busy = "1"`; после заполнения полей (и при ошибке, в `finally`) — `"0"`. Иначе исполнитель проскочит ожидание и прочитает пустые поля. Статус `role="status"`: `Order 10452 loaded` или `Order not found`.
 - Финальная кнопка → `POST /api/apps/orderdesk/commit` с состоянием
   `{order_no, issue, refund_to, amount, customer, action, tracking_checked}`, где `action` ∈ `replacement | refund | store_credit | escalated | rejected`; `actor` и `mode` берутся из query (`?actor=agent&mode=sandbox`). Затем форма очищается.
 - Журнал обработанных обращений справа (на ширине < 900 px — под формой).
@@ -234,7 +234,7 @@ lehrling/
 ### 5.7 Правило от судьи — подсказки, если судья растерялся
 Показываем судье на экране список полей (Customer, Country, Tier, Product, Amount, Days since delivery, Delivery status, Issue, Refund to) и 2 примера:
 - «Orders from Germany above 100 euros go to the supervisor» → меняет C5.
-- «VIP customers always get a refund, even after 30 days» → меняет C12; агент, скорее всего, переспросит, касается ли это повреждённых товаров.
+- «VIP customers who changed their mind always get a refund, even after 30 days» → меняет только C12 (store_credit → refund), где бы Grok ни поставил правило. Не предлагать формулировку без «changed their mind»: она может задеть C6 и C11.
 
 ---
 
@@ -473,7 +473,7 @@ Grok, STT и TTS проверяются коротким настоящим за
 ### M5. Анализ влияния и правило судьи (Dev A, 14:45–15:30)
 - `impact.py`: `impact(old_skill, new_skill, cases) -> [{case, from, to}]` — `decide` на `snapshot_fields` golden старыми и новыми правилами, разница по финальному действию.
 - `add_rule(text)`: ADD_RULE → если вопрос → `conversation.mode = confirming_rule`, агент переспрашивает → иначе impact → `state.proposal` → `emit("impact", "Your rule changes one exam decision: C5 from refund to supervisor. Should I adopt it?", speak=True)`.
-- `confirm_rule(true)`: сохранить skill (`version+1`), для изменённых кейсов записать новый эталон в `data/golden_overrides.json` (мастер одобрил), запустить экзамен; `false` → отбросить.
+- `confirm_rule(true)`: сохранить skill (`version+1`), для изменённых кейсов записать новый эталон в `data/golden_overrides.json` (мастер одобрил), запустить `exam.recheck(изменённые)` (не полный экзамен); `false` → отбросить.
 - **Готово:** «Orders from Germany above 100 euros go to the supervisor» → impact `[C5: refund → escalated]` → принять → экзамен 12/12 с учётом новой нормы → `run_ticket 10603` → escalated.
 
 ### M6. Исполнитель (Dev B, 13:00–14:30)
@@ -490,6 +490,8 @@ Grok, STT и TTS проверяются коротким настоящим за
 
 ### M8. Экзамен и доверие (Dev A, 14:00–15:00)
 - `exam.run()`: `db.reset("sandbox")` → каждый кейс через `executor.run(mode="sandbox")`, первый со `EXAM_FIRST_STEP_MS`, остальные `EXAM_STEP_MS` → сравнение с `expected` (с учётом `golden_overrides`) → `emit("exam", "C4 ✓ Store credit · R4")` → итог `emit("exam", "Eleven out of twelve. I failed C9: I refunded to another account.", speak=True)`. 15–25 с. Запуск `asyncio.create_task`.
+- **Перепроверка (recheck) вместо полного экзамена** после `teach` и `confirm_rule(true)`: полный экзамен в браузере 15–25 с ломает тайминг демо. `exam.recheck(cases)` → в окне агента по-настоящему прогоняются только изменённые и проваленные кейсы (после teach — C9, после правила судьи — C5), остальные пересчитываются тем же `rules.decide` на сохранённых снимках `snapshot_fields`. Плитки, посчитанные движком без браузера, в коуче подписаны «re-checked», итог `12/12 · 2 run live, 10 re-checked`. Это честно: решение даёт тот же движок правил. Полный экзамен в браузере — только первый (1:20–1:45). 3–5 с.
+- Пока идёт экзамен или recheck, `run_ticket` **не** получает 409, а ждёт окончания (`await exam.done`, таймаут 30 с), агент говорит «Finishing the exam first.».
 - `trust.py`: 12/12 → Geselle (`emit("level", "Clearance granted: Geselle", speak=True)`); `decide(true)` → streak+1, ≥ `MEISTER_AFTER` → Meister; отказ или Undo → streak 0, Meister → Geselle.
 
 ### M9. Голосовой ретранслятор (Dev B, 13:00–15:00)
@@ -518,7 +520,7 @@ Grok, STT и TTS проверяются коротким настоящим за
 - `tools.py`: 14 функций из 6.7 поверх модулей Dev A; у каждого ответа `say`.
 - `POST /api/voice/transcribe` (WAV → `grok.transcribe` → событие `say` в урок), `POST /api/voice/tts`, `POST /api/voice/fallback`.
 - `voice_intents.py` (только для запасного голоса): ключевые слова approve/yes → `decide(true)`, reject/no → `decide(false)`, why → `explain`, undo → `undo_last`; иначе по `conversation.mode` (`answering` → `answer_question`, `teaching` → `teach`, `confirming_rule` → `confirm_rule` по да/нет, `idle` с «rule» → `add_rule`).
-- `static/voice.js`: кнопка «Start voice» (жест пользователя для AudioContext); захват микрофона через AudioWorklet → PCM16 24 kHz → base64-куски по ~100 мс; push-to-talk пробелом и кнопкой; воспроизведение PCM без щелчков (очередь буферов); в режиме урока — сбор WAV и `transcribe`; запасной режим: Web Speech API → `/api/voice/fallback` → `say` через `/api/voice/tts` (или `speechSynthesis`, если TTS недоступен). Индикатор listening / thinking / speaking.
+- `static/voice.js`: **два режима по `data-mode`** — `lesson` (только запись WAV → transcribe, без голосовой сессии; **сдать к 13:15**, нужен на КТ1) и `coach` (всё ниже). Push-to-talk пробелом только когда фокус не в `input/select/textarea`. Кнопка «Start voice» (жест пользователя для AudioContext); захват микрофона через AudioWorklet → PCM16 24 kHz → base64-куски по ~100 мс; push-to-talk пробелом и кнопкой; воспроизведение PCM без щелчков (очередь буферов); в режиме урока — сбор WAV и `transcribe`; запасной режим: Web Speech API → `/api/voice/fallback` → `say` через `/api/voice/tts` (или `speechSynthesis`, если TTS недоступен). Индикатор listening / thinking / speaking.
 
 ### M11. e2e (Dev B, 15:00–16:00)
 - `scripts/e2e.py`: урок через Playwright от имени человека (`actor=human`, фразы через `add_comment`) → `stop_and_learn` (самопроверка прошла) → `answer_question` → `run_ticket` (ждём отказ: Lehrling) → `start_exam` → 11/12 (C9) → `teach` → 12/12, Geselle → `add_rule` («Germany above 100 → supervisor») → impact C5 → `confirm_rule(true)` → `run_ticket 10603` → escalated → `run_ticket 10602` → rejected → `run_ticket 10601` → вопрос «не знаю» → `teach` → replacement → `undo_last`. ✅/❌ по шагам и время.
@@ -534,6 +536,7 @@ Grok, STT и TTS проверяются коротким настоящим за
 - `window.__lehrlingSnapshot()` → `{fields: {label: value}, status: [тексты видимых role="status"]}` (поля с `readonly` тоже; без собственного виджета).
 - Пока урок активен (`/api/lesson/status` раз в секунду) и `actor != agent`: `change` → `fill` (без дублей), клик по кнопке → `click` в capture-фазе со снимком до клика.
 - Виджет «Lehrling is watching»: REC, подсказка «Hold SPACE and explain why», кнопки-подсказки из `golden/support_phrases.json`, кнопка **Stop & Learn**.
+- **Микрофон на уроке:** OrderDesk подключает `static/voice.js` (Dev B) в режиме `lesson` одной строкой `<script src="/static/voice.js" data-mode="lesson">`. Push-to-talk срабатывает только если фокус **не** в `input/select/textarea` (иначе пробел печатается в `Order no`); дублирующая кнопка-микрофон в виджете. Фраза → WAV → `/api/voice/transcribe` → событие `say` урока. Если STT не готов — фразы идут кнопками-подсказками, урок от этого не зависит.
 
 ### 8.3 Коуч — `/coach` (тёмная тема; на ширине 680–760 px — идеально)
 - **Шапка:** Lehrling, слоган «Show it once. It passes an exam. Then it works for you.», карточка роли (`agent_role`), шкала уровней L1/L2/L3 с сегментами до Meister, лимит, маленькие точки состояния по `/api/health`, меню ⋯ (Reset demo, Reset cache, Logs, домен).
@@ -594,7 +597,7 @@ Grok, STT и TTS проверяются коротким настоящим за
 | Время | Dev A | Dev B | Frontend |
 |---|---|---|---|
 | 12:15–13:30 | **M0 логи и health (до 12:35)**, M1 каркас, M3 правила + `golden_check` | M2 Grok (текст, STT, TTS), M6 окно агента и заполнение OrderDesk, начало M9 — всё с логами по 6.10 | OrderDesk (разметка до 12:30, логика), рекордер, виджет, отправка ошибок JS в `/api/logs/client` |
-| **13:30 КТ1** | Урок записывается в `trace.json` (с фразами через STT); Grok отвечает; агент заполняет OrderDesk справа; голосовая сессия отвечает на «hello». **Решение:** Grok Voice или запасной голос | | |
+| **13:30 КТ1** | Урок записывается в `trace.json` (фразы через STT из `voice.js` режима `lesson`; если STT ещё нет — кнопками-подсказками, это не блокирует КТ1); Grok отвечает; агент заполняет OrderDesk справа; голосовая сессия отвечает на «hello». **Решение:** Grok Voice или запасной голос | | |
 | 13:30–14:45 | M4 обучение с самопроверкой, M7 мандат, M8 экзамен | M9 ретранслятор с функциями, M10 действия | Коуч: шапка, голосовая панель, шаги 1–3, поток |
 | **14:45 КТ2** | Полный цикл кнопками: урок → правила от Grok → экзамен 11/12 → teach → 12/12. В коде фронтенда нет `TEMP` | | |
 | 14:45–16:00 | M5 влияние и правило судьи, «не знаю — спрашиваю», доверие | M10 голосовые команды, запасной голос, M11 e2e | Шаги 4–6, Clearance, 720 px, анимации |
@@ -671,6 +674,8 @@ Grok, STT и TTS проверяются коротким настоящим за
 | OrderDesk не готов к КТ2 | План Б: `DOMAIN=erp` (приложение A) — та же логика, другая программа | FE + Dev A | КТ2 |
 | Окно агента закрывает коуч / не видно на проекторе | `AGENT_WINDOW` под разрешение проектора; проверка в 16:30 | FE | 16:30 |
 | Демо ломается на сцене | Reset demo (2 с) и повтор шага; затем видео-страховка | Dev A | на сцене |
+| Dev A перегружен: M4, M7, M8 пересекаются 13:45–15:00 плюс слияние | Если на КТ1 M3 не готов — `policy.py` (M7) и `trust.py` (M8) сразу переходят Dev B: чистый код без Grok, контракты в 6.x | Dev A решает | КТ1 |
+| Неизвестен лимит времени питча | Dev A в 12:00 узнаёт у организаторов длительность выступления и Q&A; при лимите < 3 мин режем попытку обмана и Undo, оставляем урок → экзамен → правило судьи | Dev A | 12:05 |
 | Непонятно, в чьём модуле поломка | `request_id` в каждом ответе и логе → `tail_logs.py --request-id`; скриншот исполнителя при ошибке | все | сразу |
 
 ---
