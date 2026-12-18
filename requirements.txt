@@ -1,0 +1,11 @@
+# Lehrling stack (TZ §3). Dev B needs: openai, httpx, websockets, playwright, python-multipart, python-dotenv.
+# FastAPI/uvicorn required so Dev B routers mount when Dev A (or a thin harness) serves the app.
+fastapi>=0.110
+uvicorn[standard]>=0.29
+openai>=1.40
+httpx>=0.27
+websockets>=14
+python-multipart>=0.0.9
+python-dotenv>=1.0
+playwright>=1.44
+pydantic>=2.0
